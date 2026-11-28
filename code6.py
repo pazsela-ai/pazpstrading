@@ -30,6 +30,9 @@ except ImportError:
 # Setup Logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
+# Browser User-Agent to prevent Israeli/US RSS feeds (Globes, Calcalist, Yahoo) from blocking requests
+BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
 # Environment Variables
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -219,6 +222,24 @@ def analyze_with_ai(prompt: str) -> str:
 # 2. MARKET HOURS, LIVE PRICE & SAFETY CHECKS
 # ==========================================
 
+def is_supported_market_ticker(ticker: str) -> bool:
+    """Allows ONLY US stocks (no dot suffix, or class shares like BRK-B/BRK.B) and Israeli stocks (.TA)."""
+    if not ticker:
+        return False
+    if ticker.endswith(".TA"):
+        return True
+    # Reject foreign exchange suffixes like .HK, .SS, .SZ, .L, .TO, .AX, .DE, etc.
+    if "." in ticker:
+        # Allow rare US class shares like BRK.B
+        parts = ticker.split(".")
+        if len(parts) == 2 and parts[1] in ["A", "B"] and parts[0].isalpha():
+            return True
+        return False
+    # Reject pure numeric foreign codes (e.g. 9669, 0700)
+    if ticker.isdigit():
+        return False
+    return True
+
 def get_tradingview_url(ticker: str) -> str:
     """Converts .TA tickers to TLV format for TradingView URLs."""
     if ticker.endswith(".TA"):
@@ -355,15 +376,24 @@ def parse_ai_json(text: str) -> dict:
     except Exception:
         return {}
 
+def clean_md(text: str) -> str:
+    """Escapes Markdown special characters in dynamic titles so Telegram never fails to send."""
+    if not text:
+        return ""
+    return text.replace("*", "").replace("_", " ").replace("`", "'").replace("[", "(").replace("]", ")")
+
 def scan_breaking_news_events(manual_chat_id=None):
     """
-    Two-Tier News Scanner (US + Israeli Feeds) with Diagnostics:
+    Two-Tier News Scanner (US + Israeli Feeds ONLY) with Diagnostics:
     - Tier 1 (Top Priority): Contracts, FDA/Medical trials, Defense/Security tensions, Geopolitics, Leadership/M&A (Score >= 6.5).
     - Tier 2 (Strict Secondary Priority): Exceptional Actual Earnings Reports (Score >= 8.0, no mixed signals, strong guidance).
-    - Supports both English (US) and Hebrew (Israeli TASE .TA) news feeds.
+    - Strictly filters ONLY US (NYSE/NASDAQ) and Israeli (TASE .TA) tickers.
     """
     is_manual = manual_chat_id is not None
     logging.info(f"Starting Two-Tier Breaking News & Earnings Scan (Manual={is_manual})...")
+
+    # In manual test mode, look back 36 hours (catches Friday US / Thursday IL news on weekends)
+    max_age = 36.0 if is_manual else 12.0
 
     stats = {
         "feeds_ok": 0,
@@ -371,6 +401,7 @@ def scan_breaking_news_events(manual_chat_id=None):
         "articles_evaluated": 0,
         "ai_failed": 0,
         "rejected_irrelevant": 0,
+        "rejected_foreign": 0,
         "rejected_score": 0,
         "rejected_cooldown": 0,
         "rejected_liquidity": 0,
@@ -381,18 +412,19 @@ def scan_breaking_news_events(manual_chat_id=None):
 
     for feed_url in BROAD_NEWS_FEEDS:
         try:
-            feed = feedparser.parse(feed_url)
+            # Pass browser User-Agent so Globes, Calcalist & Yahoo don't block the request
+            feed = feedparser.parse(feed_url, agent=BROWSER_USER_AGENT)
             if not feed.entries:
                 stats["feeds_empty"] += 1
                 logging.warning(f"Feed returned 0 entries: {feed_url}")
                 continue
 
             stats["feeds_ok"] += 1
-            # In manual test mode, inspect top 4 fresh articles per feed (max ~35 total) so all feeds (US + IL) are sampled
-            entries_limit = 4 if is_manual else 30
+            # In manual test mode, inspect top 6 fresh articles per feed (up to 50 total) across both US & IL feeds
+            entries_limit = 6 if is_manual else 30
 
             for entry in feed.entries[:entries_limit]:
-                if is_manual and stats["articles_evaluated"] >= 35:
+                if is_manual and stats["articles_evaluated"] >= 50:
                     break
 
                 link = entry.get("link", "")
@@ -402,7 +434,7 @@ def scan_breaking_news_events(manual_chat_id=None):
                 if not is_manual and is_link_processed(link):
                     continue
 
-                if not is_article_fresh(entry, max_age_hours=12.0):
+                if not is_article_fresh(entry, max_age_hours=max_age):
                     if not is_manual:
                         mark_link_processed(link)
                     continue
@@ -413,25 +445,25 @@ def scan_breaking_news_events(manual_chat_id=None):
                 content_text = f"{title}\n{summary}"
 
                 prompt = f"""
-                You are a senior hedge fund analyst categorizing and filtering market-moving news (in English or Hebrew) for high-probability BUY setups in US and Israeli (TASE) stocks.
+                You are a senior hedge fund analyst categorizing and filtering market-moving news (in English or Hebrew) for high-probability BUY setups ONLY in US (NYSE/NASDAQ) and Israeli (TASE) stocks.
                 Analyze the following news item:
 
                 Headline/Content: "{content_text}"
 
                 CLASSIFICATION & RULES:
-                1. EVENT TYPE ("event_type"):
+                1. MARKET RESTRICTION: ONLY analyze companies traded on US exchanges (NYSE/NASDAQ) or Tel Aviv Stock Exchange (TASE, `.TA`). If the company is traded on Hong Kong (.HK), China (.SS/.SZ), London (.L), Canada (.TO), or any other foreign exchange, set "is_relevant_trade" to false and "ticker" to null.
+                2. EVENT TYPE ("event_type"):
                    - "breaking_catalyst": Major contracts/deals (חוזים ועסקאות ענק), medical/clinical trial results, FDA approvals, defense/security developments (תעשיות ביטחוניות / מתיחות ביטחונית), geopolitical developments, M&A (מיזוגים ורכישות), strategic partnerships, major executive/CEO announcements, or major positive company catalysts.
                    - "earnings_report": Quarterly/annual financial earnings releases (דוחות כספיים).
                    - "other": Routine commentary, analyst opinions, earnings previews ("what to expect"), or general macro news without a clear actionable stock.
-                2. PREVIEW FILTER: If this is an earnings preview or prediction before a report, classify as "other" and set "is_relevant_trade" to false.
-                3. TICKER IDENTIFICATION ("ticker"):
-                   - Extract the primary publicly traded stock ticker symbol directly benefiting from this news.
+                3. PREVIEW FILTER: If this is an earnings preview or prediction before a report, classify as "other" and set "is_relevant_trade" to false.
+                4. TICKER IDENTIFICATION ("ticker"):
                    - For US stocks, use standard symbol (e.g., NVDA, AAPL, LMT).
-                   - For Israeli companies traded on Tel Aviv Stock Exchange (TASE), map the Hebrew/English company name to its Yahoo Finance `.TA` ticker (e.g., אלביט מערכות -> ESLT.TA, טבע -> TEVA.TA, בנק לאומי -> LUMI.TA, הפועלים -> POLI.TA, נייס -> NICE.TA, אורמת -> ORA.TA, קמטק -> CAMT.TA, נובה -> NVMI.TA, אנלייט -> ENLT.TA, עזריאלי -> AZRG.TA, בזק -> BEZQ.TA, איי.סי.אל -> ICL.TA, אל על -> ELAL.TA, נקסט ויז'ן -> NXSN.TA, ארית -> ARYT.TA).
+                   - For Israeli companies traded on Tel Aviv Stock Exchange (TASE), map the Hebrew/English company name to its Yahoo Finance `.TA` ticker (e.g., אלביט מערכות -> ESLT.TA, טבע -> TEVA.TA, בנק לאומי -> LUMI.TA, הפועלים -> POLI.TA, נייס -> NICE.TA, אורמת -> ORA.TA, קמטק -> CAMT.TA, נובה -> NVMI.TA, אנלייט -> ENLT.TA, עזריאלי -> AZRG.TA, בזק -> BEZQ.TA, איי.סי.אל -> ICL.TA, אל על -> ELAL.TA, נקסט ויז'ן -> NXSN.TA, ארית -> ARYT.TA, דיסקונט -> DSCT.TA, מזרחי טפחות -> MZTF.TA, הפניקס -> PHOE.TA, הראל -> HARL.TA, כלל ביטוח -> CLIS.TA, מגדל -> MGDL.TA, שופרסל -> SAE.TA, ביג -> BIG.TA, מליסרון -> MLSR.TA, אמות -> AMOT.TA, גב-ים -> GVYM.TA, דלק -> DLEKG.TA, ניו-מד -> NWMD.TA, אנרג'יאן -> ENOG.TA, אלקטרה -> ELTR.TA, שפיר -> SPEN.TA, שיכון ובינוי -> SKBN.TA, חילן -> HLN.TA, מטריקס -> MTRX.TA, וואן טכנולוגיות -> ONE.TA, גילת -> GILT.TA, איתוראן -> ITRN.TA, פריורטק -> PRTC.TA, טאואר -> TSEM.TA, סאפיינס -> SPNS.TA, אודיוקודס -> AUDC.TA).
                    - If it's a dual-listed Israeli company and the news is from an Israeli source, prefer the `.TA` ticker (or US ticker if clearly US-focused).
-                4. MIXED SIGNALS ("mixed_or_negative"): True if the news is negative for the stock or has major caveats (e.g., missed revenue, lowered guidance, trial failure, lawsuit, regulatory fine).
-                5. GUIDANCE / CATALYST STRENGTH ("strong_catalyst_or_guidance"): True if guidance was raised OR the non-earnings catalyst is significant and concrete.
-                6. QUALITY SCORE ("quality_score", 1 to 10):
+                5. MIXED SIGNALS ("mixed_or_negative"): True if the news is negative for the stock or has major caveats (e.g., missed revenue, lowered guidance, trial failure, lawsuit, regulatory fine).
+                6. GUIDANCE / CATALYST STRENGTH ("strong_catalyst_or_guidance"): True if guidance was raised OR the non-earnings catalyst is significant and concrete.
+                7. QUALITY SCORE ("quality_score", 1 to 10):
                    - For "breaking_catalyst": 6.5-10.0 = concrete positive catalyst affecting a specific stock (contract win, successful trial, defense demand, strategic leadership return, major partnership).
                    - For "earnings_report": 8.0-10.0 = clean beats WITH raised guidance or strong outperformance. Anything routine/minor/mixed must score <= 7.5.
 
@@ -466,7 +498,13 @@ def scan_breaking_news_events(manual_chat_id=None):
                 if not parsed.get("is_relevant_trade") or not ticker or mixed or event_type == "other":
                     stats["rejected_irrelevant"] += 1
                     if len(stats["sample_logs"]) < 6:
-                        stats["sample_logs"].append(f"• סונן ({event_type}, ציון {score}): {title[:55]}...")
+                        stats["sample_logs"].append(f"- סונן ({event_type}, ציון {score}): {title[:55]}...")
+                    continue
+
+                # Hard block on non-US / non-Israeli stocks (e.g., .HK, .SS, .L)
+                if not is_supported_market_ticker(ticker):
+                    stats["rejected_foreign"] += 1
+                    logging.info(f"Skipped foreign non-US/IL ticker: {ticker}")
                     continue
 
                 if event_type == "breaking_catalyst":
@@ -510,6 +548,10 @@ def scan_breaking_news_events(manual_chat_id=None):
                 tp2 = round(price * 1.14, 2)
                 tv_url = get_tradingview_url(ticker)
 
+                safe_title = clean_md(title)
+                safe_summary = clean_md(parsed.get("summary_hebrew", ""))
+                safe_rec = clean_md(parsed.get("recommendation_hebrew", ""))
+
                 gap_note = f" (שינוי יומי: {gap_pct:+.2f}%)" if abs(gap_pct) >= 0.1 else ""
                 chasing_warning = "\n⚠️ *שים לב: המניה כבר רשמה עלייה חדה בעקבות הידיעה – שקול כניסה מדורגת.*" if gap_pct > 5.0 else ""
                 closed_note = "\n🕒 *השוק סגור כעת – ההתראה נשלחת להיערכות לקראת פתיחת המסחר.*" if "CLOSED" in market_status else ""
@@ -518,9 +560,9 @@ def scan_breaking_news_events(manual_chat_id=None):
                     f"{header_type}\n"
                     f"**מניה:** {ticker} | **ציון AI:** {score}/10 🔥\n"
                     f"**מצב שוק:** {market_status}{gap_note}\n"
-                    f"**כותרת/דיווח:** {title}\n\n"
-                    f"💡 **ניתוח והסקה:**\n{parsed.get('summary_hebrew', '')}\n\n"
-                    f"📌 **המלצת קנייה:** {parsed.get('recommendation_hebrew', '')}"
+                    f"**כותרת/דיווח:** {safe_title}\n\n"
+                    f"💡 **ניתוח והסקה:**\n{safe_summary}\n\n"
+                    f"📌 **המלצת קנייה:** {safe_rec}"
                     f"{chasing_warning}{closed_note}\n\n"
                     f"🎯 **פרמטרי פוזיציה (BUY):**\n"
                     f"• מחיר כניסה חי משוער: {currency_sym}{price:.2f}\n"
@@ -548,23 +590,24 @@ def scan_breaking_news_events(manual_chat_id=None):
 
     logging.info(f"Finished News Scan. Stats: {stats}")
 
-    # Send diagnostic summary report when triggered manually
+    # Send diagnostic summary report when triggered manually (plain text so special chars never break sending)
     if is_manual and bot:
         samples_text = "\n".join(stats["sample_logs"]) if stats["sample_logs"] else "אין דוגמאות סינון"
         report_msg = (
-            f"📋 **דוח בקרת סריקת חדשות ידנית (ארה\"ב + ישראל):**\n\n"
+            f"📋 דוח בקרת סריקת חדשות ידנית (ארה\"ב + ישראל - {int(max_age)} שעות אחרונות):\n\n"
             f"• פידים תקינים שנטענו: {stats['feeds_ok']} מתוך {len(BROAD_NEWS_FEEDS)}\n"
             f"• כתבות טריות שנותחו ע\"י AI: {stats['articles_evaluated']}\n"
-            f"• **התראות חדשותיות שנשלחו:** {stats['alerts_sent']}\n\n"
-            f"🔍 **פירוט סינונים:**\n"
+            f"• התראות חדשותיות שנשלחו: {stats['alerts_sent']}\n\n"
+            f"🔍 פירוט סינונים:\n"
             f"• כתבות כלליות / לא רלוונטיות: {stats['rejected_irrelevant']}\n"
+            f"• מניות זרות שנחסמו (לא ארה\"ב/ישראל): {stats['rejected_foreign']}\n"
             f"• ציון איכות נמוך מהסף: {stats['rejected_score']}\n"
             f"• טיקר לא תקין / נזילות נמוכה: {stats['rejected_liquidity']}\n"
             f"• נחסמו עקב זינוק קיצוני (>15%): {stats['rejected_chasing']}\n"
             f"• שגיאות חיבור למנוע AI: {stats['ai_failed']}\n\n"
-            f"📝 **דוגמאות לכותרות שנסרקו וסוננו:**\n{samples_text}"
+            f"📝 דוגמאות לכותרות שנסרקו וסוננו:\n{samples_text}"
         )
-        bot.send_message(manual_chat_id, report_msg, parse_mode="Markdown")
+        bot.send_message(manual_chat_id, report_msg)
 
 
 # ==========================================
@@ -778,17 +821,17 @@ if bot:
     def cmd_start_or_status(message):
         bot.reply_to(
             message,
-            "🤖 **PazPSTrading Bot v3.2 (US + Israel)** פעיל, מחובר לשרת ומוכן לפעולה!\n\n"
+            "🤖 PazPSTrading Bot v3.3 (US + Israel Only) פעיל, מחובר לשרת ומוכן לפעולה!\n\n"
             "פקודות בקרה זמינות:\n"
-            "• `/test_news` - סריקת חדשות ודוחות ידנית (ארה\"ב + ישראל) + דוח אבחון מלא\n"
-            "• `/test_tech` - סריקה טכנית ידנית על ה-Watchlist\n"
-            "• `/test_news_demo` - בדיקת סימולציה למניה אמריקאית (NVDA)\n"
-            "• `/test_news_demo_il` - בדיקת סימולציה למניה ישראלית מידיעה בעברית (אלביט מערכות - ESLT.TA)"
+            "• /test_news - סריקת חדשות ודוחות ידנית (36 שעות אחורה, ארה\"ב + ישראל) + דוח אבחון מלא\n"
+            "• /test_tech - סריקה טכנית ידנית על ה-Watchlist\n"
+            "• /test_news_demo - בדיקת סימולציה למניה אמריקאית (NVDA)\n"
+            "• /test_news_demo_il - בדיקת סימולציה למניה ישראלית מידיעה בעברית (אלביט מערכות - ESLT.TA)"
         )
 
     @bot.message_handler(commands=['test_news'])
     def cmd_test_news(message):
-        bot.reply_to(message, "🔍 מריץ סריקת חדשות ידנית על הפידים החיים בארה\"ב ובישראל (המתן כ-20-35 שניות לדוח סיכום)...")
+        bot.reply_to(message, "🔍 מריץ סריקת חדשות ידנית על הפידים החיים בארה\"ב ובישראל (36 שעות אחורה, המתן כ-30-45 שניות לדוח סיכום)...")
         scan_breaking_news_events(manual_chat_id=message.chat.id)
 
     @bot.message_handler(commands=['test_news_demo'])
@@ -906,7 +949,7 @@ if bot:
 
 @app.route("/", methods=["GET"])
 def index():
-    return "PazPSTrading Bot v3.2 (US + Israel) is running smoothly!", 200
+    return "PazPSTrading Bot v3.3 (US + Israel Only) is running smoothly!", 200
 
 @app.route("/set_webhook", methods=["GET"])
 def set_webhook_route():
