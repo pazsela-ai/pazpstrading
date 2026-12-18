@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import hashlib
 import threading
 import sqlite3
 import logging
@@ -42,6 +43,22 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+# ==========================================
+# TUNABLE STRATEGY & ANTI-SPAM CONFIGURATION
+# ==========================================
+MIN_NEWS_SCORE_CATALYST = 8.0      # Raised from 6.5 -> 8.0 to cut noisy headlines
+MIN_NEWS_SCORE_EARNINGS = 8.0      # High bar for earnings reports
+NEWS_COOLDOWN_HOURS = 72           # 3 days cooldown per ticker (was 24h)
+TECH_COOLDOWN_HOURS = 72           # 3 days cooldown per ticker (was 48h)
+MIN_US_PRICE = 2.0                 # Avoid penny stocks (< $2)
+MIN_DAILY_LIQUIDITY_USD = 2000000  # $2M daily liquidity for US stocks
+MIN_DAILY_LIQUIDITY_ILS = 2000000  # 2M ILS daily liquidity for TASE stocks
+MAX_POSITIVE_GAP_PCT = 15.0        # Don't chase extreme upward spikes
+MIN_NEGATIVE_GAP_PCT = -2.0        # Reject "sell the news" drops (> 2% down)
+ALLOW_CLOSED_MARKET_ALERTS = False # Prevent overnight entry/SL noise on closed markets
+MAX_RSI_FOR_NEWS = 80.0            # Avoid buying extremely overbought spikes
+MIN_SMA50_RATIO_FOR_NEWS = 0.90    # Avoid severe falling knives (>10% below SMA50)
 
 # Initialize API Clients
 if OPENAI_API_KEY:
@@ -107,7 +124,7 @@ DB_PATH = "trading_bot_state.db"
 # ==========================================
 
 def init_db():
-    """Initializes SQLite tables so state survives Render server restarts."""
+    """Initializes SQLite tables so state survives Render server restarts (if persistent disk is mounted)."""
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
@@ -123,8 +140,34 @@ def init_db():
                 processed_ts REAL
             )
         ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS processed_titles (
+                title_hash TEXT PRIMARY KEY,
+                raw_title TEXT,
+                processed_ts REAL
+            )
+        ''')
+        c.execute('''
+            CREATE TABLE IF NOT EXISTS alerts_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT,
+                source TEXT,
+                ticker TEXT,
+                event_type TEXT,
+                quality_score REAL,
+                entry_price REAL,
+                sl_price REAL,
+                tp1_price REAL,
+                tp2_price REAL,
+                currency TEXT,
+                gap_percent REAL,
+                rsi REAL,
+                summary_hebrew TEXT
+            )
+        ''')
         cutoff = time.time() - (7 * 86400)
         c.execute('DELETE FROM processed_links WHERE processed_ts < ?', (cutoff,))
+        c.execute('DELETE FROM processed_titles WHERE processed_ts < ?', (cutoff,))
         conn.commit()
         conn.close()
     except Exception as e:
@@ -132,7 +175,7 @@ def init_db():
 
 init_db()
 
-def is_in_cooldown(ticker: str, hours: int = 24) -> bool:
+def is_in_cooldown(ticker: str, hours: int = 72) -> bool:
     """Checks if ticker was alerted within the last N hours."""
     try:
         conn = sqlite3.connect(DB_PATH)
@@ -140,9 +183,8 @@ def is_in_cooldown(ticker: str, hours: int = 24) -> bool:
         c.execute('SELECT last_sent_ts FROM ticker_cooldowns WHERE ticker = ?', (ticker,))
         row = c.fetchone()
         conn.close()
-        if row:
-            if (time.time() - row[0]) < (hours * 3600):
-                return True
+        if row and (time.time() - row[0]) < (hours * 3600):
+            return True
         return False
     except Exception:
         return False
@@ -177,6 +219,77 @@ def mark_link_processed(link: str):
         conn.close()
     except Exception as e:
         logging.error(f"SQLite mark_link error: {e}")
+
+def compute_title_hash(title: str) -> str:
+    """Normalizes headline text to prevent duplicate syndicated stories across RSS feeds."""
+    clean = re.sub(r'[^a-zA-Z0-9\u0590-\u05FF ]+', ' ', (title or "").lower())
+    clean = re.sub(r'\s+', ' ', clean).strip()[:80]
+    return hashlib.sha256(clean.encode('utf-8')).hexdigest()
+
+def is_title_processed(title: str) -> bool:
+    if not title or len(title.strip()) < 10:
+        return False
+    try:
+        t_hash = compute_title_hash(title)
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute('SELECT 1 FROM processed_titles WHERE title_hash = ?', (t_hash,))
+        exists = c.fetchone() is not None
+        conn.close()
+        return exists
+    except Exception:
+        return False
+
+def mark_title_processed(title: str):
+    if not title or len(title.strip()) < 10:
+        return
+    try:
+        t_hash = compute_title_hash(title)
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute(
+            'REPLACE INTO processed_titles (title_hash, raw_title, processed_ts) VALUES (?, ?, ?)',
+            (t_hash, title[:200], time.time())
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logging.error(f"SQLite mark_title error: {e}")
+
+def log_alert_history(
+    source: str,
+    ticker: str,
+    event_type: str,
+    quality_score: float,
+    entry_price: float,
+    sl_price: float,
+    tp1_price: float,
+    tp2_price: float,
+    currency: str,
+    gap_percent: float = 0.0,
+    rsi: float = 0.0,
+    summary_hebrew: str = ""
+):
+    """Saves every sent alert to SQLite so real performance can be tracked empirically over time."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+        c.execute('''
+            INSERT INTO alerts_history (
+                created_at, source, ticker, event_type, quality_score,
+                entry_price, sl_price, tp1_price, tp2_price, currency,
+                gap_percent, rsi, summary_hebrew
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            datetime.datetime.now(TZ_IL).strftime("%Y-%m-%d %H:%M:%S"),
+            source, ticker, event_type, quality_score,
+            entry_price, sl_price, tp1_price, tp2_price, currency,
+            round(gap_percent, 2), round(rsi, 1), summary_hebrew[:500]
+        ))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logging.error(f"SQLite log_alert_history error: {e}")
 
 
 # ==========================================
@@ -223,8 +336,21 @@ def analyze_with_ai(prompt: str) -> str:
 
 
 # ==========================================
-# 2. MARKET HOURS, LIVE PRICE & SAFETY CHECKS
+# 2. MARKET HOURS, LIVE PRICE, CURRENCY & ATR HELPERS
 # ==========================================
+
+def smart_round(price: float) -> float:
+    """Uses 4 decimal places for low-priced stocks so Stop-Loss % isn't distorted."""
+    if price < 2.0:
+        return round(price, 4)
+    return round(price, 2)
+
+def format_price(price: float, currency_sym: str) -> str:
+    """Formats prices cleanly in USD, ILS, or Israeli Agorot."""
+    decimals = 4 if price < 2.0 else 2
+    if currency_sym == "אג'":
+        return f"{price:,.{decimals}f} אג'"
+    return f"{currency_sym}{price:,.{decimals}f}"
 
 def is_supported_market_ticker(ticker: str) -> bool:
     """Allows ONLY US stocks (no dot suffix, or class shares like BRK-B/BRK.B) and Israeli stocks (.TA)."""
@@ -274,17 +400,19 @@ def check_market_status(ticker: str) -> str:
 def get_live_quote_and_liquidity(ticker: str) -> dict:
     """
     Fetches live price (including extended hours), previous close, gap %,
-    and 20-day average liquidity.
+    20-day average liquidity (properly normalized for TASE Agorot 'ILA'),
+    and currency symbol.
     """
     try:
         t_obj = yf.Ticker(ticker)
         hist = t_obj.history(period="25d")
         if hist.empty or len(hist) < 5:
-            return {"valid": False}
+            return {"valid": False, "reason": "no_history"}
 
         avg_volume_20d = float(hist['Volume'].tail(20).mean())
         prev_close = float(hist['Close'].iloc[-2]) if len(hist) >= 2 else float(hist['Close'].iloc[-1])
         live_price = float(hist['Close'].iloc[-1])
+        raw_currency = "ILS" if ticker.endswith(".TA") else "USD"
 
         try:
             fast = t_obj.fast_info
@@ -292,12 +420,29 @@ def get_live_quote_and_liquidity(ticker: str) -> dict:
                 live_price = float(fast.last_price)
             if hasattr(fast, 'previous_close') and fast.previous_close and fast.previous_close > 0:
                 prev_close = float(fast.previous_close)
+            if hasattr(fast, 'currency') and fast.currency:
+                raw_currency = str(fast.currency).upper()
         except Exception:
             pass
 
-        daily_liquidity = live_price * avg_volume_20d
-        if daily_liquidity < 500000:
-            return {"valid": False}
+        # Handle Israeli Agorot (ILA) vs Shekels (ILS) accurately
+        is_agorot = ticker.endswith(".TA") and raw_currency == "ILA"
+        if is_agorot:
+            currency_sym = "אג'"
+            price_in_base_currency = live_price / 100.0
+        elif ticker.endswith(".TA"):
+            currency_sym = "₪"
+            price_in_base_currency = live_price
+        else:
+            currency_sym = "$"
+            price_in_base_currency = live_price
+            if live_price < MIN_US_PRICE:
+                return {"valid": False, "reason": "penny_stock"}
+
+        daily_liquidity = price_in_base_currency * avg_volume_20d
+        min_liq = MIN_DAILY_LIQUIDITY_ILS if ticker.endswith(".TA") else MIN_DAILY_LIQUIDITY_USD
+        if daily_liquidity < min_liq:
+            return {"valid": False, "reason": "low_liquidity"}
 
         gap_percent = ((live_price - prev_close) / prev_close) * 100 if prev_close > 0 else 0.0
 
@@ -307,11 +452,49 @@ def get_live_quote_and_liquidity(ticker: str) -> dict:
             "prev_close": prev_close,
             "gap_percent": gap_percent,
             "avg_volume_20d": avg_volume_20d,
-            "liquidity": daily_liquidity
+            "liquidity": daily_liquidity,
+            "currency_sym": currency_sym,
+            "is_agorot": is_agorot
         }
     except Exception as e:
         logging.error(f"Quote/liquidity error for {ticker}: {e}")
-        return {"valid": False}
+        return {"valid": False, "reason": "error"}
+
+def get_news_technical_context(ticker: str, live_price: float) -> dict:
+    """
+    Computes ATR(14), SMA50, and RSI(14) for news-triggered trades so Stop-Loss
+    adapts to each stock's real volatility and falling knives / extreme spikes are filtered out.
+    """
+    try:
+        df = yf.download(ticker, period="75d", interval="1d", progress=False)
+        if df.empty or len(df) < 20:
+            return {"ok": True, "risk_pct": 4.5, "rsi": 55.0, "sma50": live_price}
+
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+
+        df['ATR'] = ta.atr(df['High'], df['Low'], df['Close'], length=14)
+        df['RSI'] = ta.rsi(df['Close'], length=14)
+        df['SMA50'] = ta.sma(df['Close'], length=50)
+
+        curr_atr = float(df['ATR'].iloc[-1]) if not pd.isna(df['ATR'].iloc[-1]) else (live_price * 0.03)
+        curr_rsi = float(df['RSI'].iloc[-1]) if not pd.isna(df['RSI'].iloc[-1]) else 55.0
+        curr_sma50 = float(df['SMA50'].iloc[-1]) if not pd.isna(df['SMA50'].iloc[-1]) else live_price
+
+        # Dynamic ATR-based stop loss: 1.5x ATR, clamped between 3.0% and 6.5%
+        atr_risk_pct = (1.5 * curr_atr / live_price) * 100.0 if live_price > 0 else 4.5
+        risk_pct = max(3.0, min(6.5, atr_risk_pct))
+
+        return {
+            "ok": True,
+            "risk_pct": risk_pct,
+            "rsi": curr_rsi,
+            "sma50": curr_sma50,
+            "atr": curr_atr
+        }
+    except Exception as e:
+        logging.warning(f"Technical context fallback for {ticker}: {e}")
+        return {"ok": True, "risk_pct": 4.5, "rsi": 55.0, "sma50": live_price}
 
 def is_earnings_within_days(ticker: str, days: int = 3) -> bool:
     """Checks if the company has an upcoming earnings report within N days."""
@@ -385,7 +568,13 @@ NEWS_SCAN_LOCK = threading.Lock()
 
 def scan_breaking_news_events(manual_chat_id=None):
     """
-    Two-Tier News Scanner (US + Israeli Feeds ONLY) with Diagnostics & Concurrency Lock.
+    Two-Tier News Scanner (US + Israeli Feeds ONLY) with:
+    - Title deduplication before calling AI
+    - Higher quality score bar (8.0+) & PR fluff rejection
+    - Closed-market spam prevention
+    - Negative gap ("sell the news") & technical trend (SMA50/RSI) filtering
+    - ATR-based dynamic Stop Loss & 1:2 / 1:3 R:R targets
+    - TASE Agorot (ILA) liquidity normalization
     """
     if not NEWS_SCAN_LOCK.acquire(blocking=False):
         logging.info("News scan already running in background, skipping duplicate trigger.")
@@ -395,7 +584,7 @@ def scan_breaking_news_events(manual_chat_id=None):
 
     try:
         is_manual = manual_chat_id is not None
-        logging.info(f"Starting Two-Tier Breaking News & Earnings Scan (Manual={is_manual})...")
+        logging.info(f"Starting Enhanced News & Earnings Scan (Manual={is_manual})...")
 
         max_age = 36.0 if is_manual else 12.0
 
@@ -403,13 +592,17 @@ def scan_breaking_news_events(manual_chat_id=None):
             "feeds_ok": 0,
             "feeds_empty": 0,
             "articles_evaluated": 0,
+            "skipped_dup_title": 0,
             "ai_failed": 0,
             "rejected_irrelevant": 0,
             "rejected_foreign": 0,
             "rejected_score": 0,
             "rejected_cooldown": 0,
+            "rejected_closed": 0,
             "rejected_liquidity": 0,
             "rejected_chasing": 0,
+            "rejected_sell_news": 0,
+            "rejected_technical": 0,
             "alerts_sent": 0,
             "sample_logs": []
         }
@@ -430,10 +623,16 @@ def scan_breaking_news_events(manual_chat_id=None):
                         break
 
                     link = entry.get("link", "")
+                    title = entry.get("title", "")
                     if not link:
                         continue
 
                     if not is_manual and is_link_processed(link):
+                        continue
+
+                    if not is_manual and is_title_processed(title):
+                        stats["skipped_dup_title"] += 1
+                        mark_link_processed(link)
                         continue
 
                     if not is_article_fresh(entry, max_age_hours=max_age):
@@ -442,31 +641,31 @@ def scan_breaking_news_events(manual_chat_id=None):
                         continue
 
                     stats["articles_evaluated"] += 1
-                    title = entry.get("title", "")
                     summary = entry.get("summary", "")
                     content_text = f"{title}\n{summary}"
 
                     prompt = f"""
-                    You are a senior hedge fund analyst categorizing and filtering market-moving news (in English or Hebrew) for high-probability BUY setups ONLY in US (NYSE/NASDAQ) and Israeli (TASE) stocks.
-                    Analyze the following news item:
+                    You are a senior hedge fund analyst filtering market-moving news (in English or Hebrew) for HIGH-CONVICTION BUY setups ONLY in US (NYSE/NASDAQ) and Israeli (TASE) stocks.
+                    Be VERY selective to prevent alert spam. Reject routine PR fluff.
 
                     Headline/Content: "{content_text}"
 
                     CLASSIFICATION & RULES:
-                    1. MARKET RESTRICTION: ONLY analyze companies traded on US exchanges (NYSE/NASDAQ) or Tel Aviv Stock Exchange (TASE, `.TA`). If the company is traded on Hong Kong (.HK), China (.SS/.SZ), London (.L), Canada (.TO), or any other foreign exchange, set "is_relevant_trade" to false and "ticker" to null.
+                    1. MARKET RESTRICTION: ONLY analyze companies traded on US exchanges (NYSE/NASDAQ) or Tel Aviv Stock Exchange (TASE, `.TA`). If foreign (.HK, .SS, .SZ, .L, .TO, etc.), set "is_relevant_trade" to false and "ticker" to null.
                     2. EVENT TYPE ("event_type"):
-                       - "breaking_catalyst": Major contracts/deals (חוזים ועסקאות ענק), medical/clinical trial results, FDA approvals, defense/security developments (תעשיות ביטחוניות / מתיחות ביטחונית), geopolitical developments, M&A (מיזוגים ורכישות), strategic partnerships, major executive/CEO announcements, or major positive company catalysts.
+                       - "breaking_catalyst": Major concrete contracts/deals with disclosed material value, FDA approvals, Phase 3 clinical trial successes, defense/security major orders, M&A buyouts, or game-changing strategic partnerships.
                        - "earnings_report": Quarterly/annual financial earnings releases (דוחות כספיים).
-                       - "other": Routine commentary, analyst opinions, earnings previews ("what to expect"), or general macro news without a clear actionable stock.
-                    3. PREVIEW FILTER: If this is an earnings preview or prediction before a report, classify as "other" and set "is_relevant_trade" to false.
-                    4. TICKER IDENTIFICATION ("ticker"):
-                       - For US stocks, use standard symbol (e.g., NVDA, AAPL, LMT).
-                       - For Israeli companies traded on Tel Aviv Stock Exchange (TASE), map the Hebrew/English company name to its Yahoo Finance `.TA` ticker (e.g., אלביט מערכות -> ESLT.TA, טבע -> TEVA.TA, בנק לאומי -> LUMI.TA, הפועלים -> POLI.TA, נייס -> NICE.TA, אורמת -> ORA.TA, קמטק -> CAMT.TA, נובה -> NVMI.TA, אנלייט -> ENLT.TA, עזריאלי -> AZRG.TA, בזק -> BEZQ.TA, איי.סי.אל -> ICL.TA, אל על -> ELAL.TA, נקסט ויז'ן -> NXSN.TA, ארית -> ARYT.TA, דיסקונט -> DSCT.TA, מזרחי טפחות -> MZTF.TA, הפניקס -> PHOE.TA, הראל -> HARL.TA, כלל ביטוח -> CLIS.TA, מגדל -> MGDL.TA, שופרסל -> SAE.TA, ביג -> BIG.TA, מליסרון -> MLSR.TA, אמות -> AMOT.TA, גב-ים -> GVYM.TA, דלק -> DLEKG.TA, ניו-מד -> NWMD.TA, אנרג'יאן -> ENOG.TA, אלקטרה -> ELTR.TA, שפיר -> SPEN.TA, שיכון ובינוי -> SKBN.TA, חילן -> HLN.TA, מטריקס -> MTRX.TA, וואן טכנולוגיות -> ONE.TA, גילת -> GILT.TA, איתוראן -> ITRN.TA, פריורטק -> PRTC.TA, טאואר -> TSEM.TA, סאפיינס -> SPNS.TA, אודיוקודס -> AUDC.TA).
-                    5. MIXED SIGNALS ("mixed_or_negative"): True if the news is negative for the stock or has major caveats (e.g., missed revenue, lowered guidance, trial failure, lawsuit, regulatory fine).
-                    6. GUIDANCE / CATALYST STRENGTH ("strong_catalyst_or_guidance"): True if guidance was raised OR the non-earnings catalyst is significant and concrete.
-                    7. QUALITY SCORE ("quality_score", 1 to 10):
-                       - For "breaking_catalyst": 6.5-10.0 = concrete positive catalyst affecting a specific stock.
-                       - For "earnings_report": 8.0-10.0 = clean beats WITH raised guidance or strong outperformance.
+                       - "other": Routine commentary, analyst opinions, earnings previews, minor awards, marketing/PR press releases, webinars, conference participation, or general macro news.
+                    3. PR FLUFF FILTER: If the item is a promotional press release, minor product update, small-cap hype, or conference announcement (common on GlobeNewswire), classify as "other" and set "is_relevant_trade" to false.
+                    4. PREVIEW FILTER: If this is an earnings preview/prediction, classify as "other" and set "is_relevant_trade" to false.
+                    5. TICKER IDENTIFICATION ("ticker"):
+                       - US stocks: standard symbol (e.g., NVDA, AAPL, LMT).
+                       - Israeli stocks (TASE): Yahoo Finance `.TA` ticker (e.g., אלביט מערכות -> ESLT.TA, טבע -> TEVA.TA, בנק לאומי -> LUMI.TA, הפועלים -> POLI.TA, נייס -> NICE.TA, אורמת -> ORA.TA, קמטק -> CAMT.TA, נובה -> NVMI.TA, אנלייט -> ENLT.TA, עזריאלי -> AZRG.TA, בזק -> BEZQ.TA, איי.סי.אל -> ICL.TA, אל על -> ELAL.TA, נקסט ויז'ן -> NXSN.TA, ארית -> ARYT.TA, דיסקונט -> DSCT.TA, מזרחי טפחות -> MZTF.TA, הפניקס -> PHOE.TA, הראל -> HARL.TA, כלל ביטוח -> CLIS.TA, מגדל -> MGDL.TA, שופרסל -> SAE.TA, ביג -> BIG.TA, מליסרון -> MLSR.TA, אמות -> AMOT.TA, גב-ים -> GVYM.TA, דלק -> DLEKG.TA, ניו-מד -> NWMD.TA, אנרג'יאן -> ENOG.TA, אלקטרה -> ELTR.TA, שפיר -> SPEN.TA, שיכון ובינוי -> SKBN.TA, חילן -> HLN.TA, מטריקס -> MTRX.TA, וואן טכנולוגיות -> ONE.TA, גילת -> GILT.TA, איתוראן -> ITRN.TA, פריורטק -> PRTC.TA, טאואר -> TSEM.TA, סאפיינס -> SPNS.TA, אודיוקודס -> AUDC.TA).
+                    6. MIXED SIGNALS ("mixed_or_negative"): True if negative or mixed (missed revenue, lowered guidance, dilution, lawsuit, trial failure).
+                    7. GUIDANCE / CATALYST STRENGTH ("strong_catalyst_or_guidance"): True ONLY if guidance was raised OR the non-earnings catalyst is undeniably material.
+                    8. QUALITY SCORE ("quality_score", 1 to 10):
+                       - 8.0-10.0: Rare, concrete, high-impact catalyst or clean earnings beat WITH raised guidance.
+                       - Below 8.0: Moderate, routine, speculative, or PR-heavy news.
 
                     Return ONLY valid JSON:
                     {{
@@ -484,6 +683,7 @@ def scan_breaking_news_events(manual_chat_id=None):
                     ai_response = analyze_with_ai(prompt)
                     if not is_manual:
                         mark_link_processed(link)
+                        mark_title_processed(title)
 
                     if not ai_response:
                         stats["ai_failed"] += 1
@@ -508,23 +708,28 @@ def scan_breaking_news_events(manual_chat_id=None):
                         continue
 
                     if event_type == "breaking_catalyst":
-                        if score < 6.5:
+                        if score < MIN_NEWS_SCORE_CATALYST or not strong_catalyst:
                             stats["rejected_score"] += 1
                             continue
-                        header_type = "🚨 **איתות חדשותי מתפרץ - עדיפות עליונה (קנייה)**"
+                        header_type = "🚨 **איתות חדשותי מובחר - עדיפות עליונה (קנייה)**"
                     elif event_type == "earnings_report":
-                        if score < 8.0 or not strong_catalyst:
+                        if score < MIN_NEWS_SCORE_EARNINGS or not strong_catalyst:
                             stats["rejected_score"] += 1
                             continue
                         header_type = "📄 **איתות דוח כספי מובחר (קנייה)**"
                     else:
                         continue
 
-                    if not is_manual and is_in_cooldown(ticker, hours=24):
+                    if not is_manual and is_in_cooldown(ticker, hours=NEWS_COOLDOWN_HOURS):
                         stats["rejected_cooldown"] += 1
                         continue
 
                     market_status = check_market_status(ticker)
+                    if not is_manual and not ALLOW_CLOSED_MARKET_ALERTS and "CLOSED" in market_status:
+                        stats["rejected_closed"] += 1
+                        logging.info(f"Skipped closed-market news alert for {ticker}")
+                        continue
+
                     quote = get_live_quote_and_liquidity(ticker)
                     if not quote.get("valid"):
                         stats["rejected_liquidity"] += 1
@@ -532,15 +737,36 @@ def scan_breaking_news_events(manual_chat_id=None):
 
                     price = quote["live_price"]
                     gap_pct = quote["gap_percent"]
+                    currency_sym = quote["currency_sym"]
 
-                    if gap_pct > 15.0:
+                    # Reject chasing extreme spikes
+                    if gap_pct > MAX_POSITIVE_GAP_PCT:
                         stats["rejected_chasing"] += 1
                         continue
 
-                    currency_sym = "₪" if ticker.endswith(".TA") else "$"
-                    sl = round(price * 0.965, 2)
-                    tp1 = round(price * 1.07, 2)
-                    tp2 = round(price * 1.14, 2)
+                    # Reject "sell the news" reactions
+                    if gap_pct < MIN_NEGATIVE_GAP_PCT:
+                        stats["rejected_sell_news"] += 1
+                        logging.info(f"Skipped sell-the-news drop for {ticker} (Gap: {gap_pct:.2f}%)")
+                        continue
+
+                    # ATR-based dynamic risk & basic technical health check
+                    tech_ctx = get_news_technical_context(ticker, price)
+                    curr_rsi = tech_ctx.get("rsi", 55.0)
+                    curr_sma50 = tech_ctx.get("sma50", price)
+
+                    if curr_rsi > MAX_RSI_FOR_NEWS or (curr_sma50 > 0 and price < curr_sma50 * MIN_SMA50_RATIO_FOR_NEWS):
+                        stats["rejected_technical"] += 1
+                        logging.info(f"Skipped news alert for {ticker} due to tech filter (RSI={curr_rsi:.1f}, price vs SMA50)")
+                        continue
+
+                    risk_pct = tech_ctx.get("risk_pct", 4.5)
+                    tp1_pct = risk_pct * 2.0
+                    tp2_pct = risk_pct * 3.0
+
+                    sl = smart_round(price * (1 - risk_pct / 100.0))
+                    tp1 = smart_round(price * (1 + tp1_pct / 100.0))
+                    tp2 = smart_round(price * (1 + tp2_pct / 100.0))
                     tv_url = get_tradingview_url(ticker)
 
                     safe_title = clean_md(title)
@@ -549,21 +775,21 @@ def scan_breaking_news_events(manual_chat_id=None):
 
                     gap_note = f" (שינוי יומי: {gap_pct:+.2f}%)" if abs(gap_pct) >= 0.1 else ""
                     chasing_warning = "\n⚠️ *שים לב: המניה כבר רשמה עלייה חדה בעקבות הידיעה – שקול כניסה מדורגת.*" if gap_pct > 5.0 else ""
-                    closed_note = "\n🕒 *השוק סגור כעת – ההתראה נשלחת להיערכות לקראת פתיחת המסחר.*" if "CLOSED" in market_status else ""
+                    closed_note = "\n🕒 *השוק סגור כעת – התראת מעקב בלבד (נשלחה מסריקה ידנית).*" if "CLOSED" in market_status else ""
 
                     msg = (
                         f"{header_type}\n"
                         f"**מניה:** {ticker} | **ציון AI:** {score}/10 🔥\n"
-                        f"**מצב שוק:** {market_status}{gap_note}\n"
+                        f"**מצב שוק:** {market_status}{gap_note} | **RSI:** {curr_rsi:.0f}\n"
                         f"**כותרת/דיווח:** {safe_title}\n\n"
                         f"💡 **ניתוח והסקה:**\n{safe_summary}\n\n"
                         f"📌 **המלצת קנייה:** {safe_rec}"
                         f"{chasing_warning}{closed_note}\n\n"
-                        f"🎯 **פרמטרי פוזיציה (BUY):**\n"
-                        f"• מחיר כניסה חי משוער: {currency_sym}{price:.2f}\n"
-                        f"• Stop Loss (3.5%): {currency_sym}{sl:.2f}\n"
-                        f"• Target 1 (7%): {currency_sym}{tp1:.2f} *(בהגעה ליעד: מימוש 50% והעלאת סטופ למחיר כניסה)*\n"
-                        f"• Target 2 (14%): {currency_sym}{tp2:.2f}"
+                        f"🎯 **פרמטרי פוזיציה (BUY - מותאם ATR):**\n"
+                        f"• מחיר כניסה חי משוער: {format_price(price, currency_sym)}\n"
+                        f"• Stop Loss ({risk_pct:.1f}%): {format_price(sl, currency_sym)}\n"
+                        f"• Target 1 ({tp1_pct:.1f}%): {format_price(tp1, currency_sym)} *(מימוש 50% והעלאת סטופ לכניסה)*\n"
+                        f"• Target 2 ({tp2_pct:.1f}%): {format_price(tp2, currency_sym)}"
                     )
 
                     markup = InlineKeyboardMarkup()
@@ -575,10 +801,16 @@ def scan_breaking_news_events(manual_chat_id=None):
                     target_chat = manual_chat_id or TELEGRAM_CHAT_ID
                     if bot and target_chat:
                         bot.send_message(target_chat, msg, parse_mode="Markdown", reply_markup=markup)
+                        log_alert_history(
+                            source="news", ticker=ticker, event_type=event_type,
+                            quality_score=score, entry_price=price, sl_price=sl,
+                            tp1_price=tp1, tp2_price=tp2, currency=currency_sym,
+                            gap_percent=gap_pct, rsi=curr_rsi, summary_hebrew=safe_summary
+                        )
                         if not is_manual:
                             set_cooldown(ticker)
                         stats["alerts_sent"] += 1
-                        logging.info(f"Sent {event_type} alert for {ticker} (Score: {score}, Gap: {gap_pct:.2f}%)")
+                        logging.info(f"Sent {event_type} alert for {ticker} (Score: {score}, Risk: {risk_pct:.1f}%, Gap: {gap_pct:.2f}%)")
 
             except Exception as e:
                 logging.error(f"Error processing feed {feed_url}: {e}")
@@ -591,13 +823,17 @@ def scan_breaking_news_events(manual_chat_id=None):
                 f"📋 דוח בקרת סריקת חדשות ידנית (ארה\"ב + ישראל - {int(max_age)} שעות אחרונות):\n\n"
                 f"• פידים תקינים שנטענו: {stats['feeds_ok']} מתוך {len(BROAD_NEWS_FEEDS)}\n"
                 f"• כתבות טריות שנותחו ע\"י AI: {stats['articles_evaluated']}\n"
+                f"• כותרות כפולות שנחסמו לפני AI: {stats['skipped_dup_title']}\n"
                 f"• התראות חדשותיות שנשלחו: {stats['alerts_sent']}\n\n"
                 f"🔍 פירוט סינונים:\n"
-                f"• כתבות כלליות / לא רלוונטיות: {stats['rejected_irrelevant']}\n"
-                f"• מניות זרות שנחסמו (לא ארה\"ב/ישראל): {stats['rejected_foreign']}\n"
-                f"• ציון איכות נמוך מהסף: {stats['rejected_score']}\n"
-                f"• טיקר לא תקין / נזילות נמוכה: {stats['rejected_liquidity']}\n"
-                f"• נחסמו עקב זינוק קיצוני (>15%): {stats['rejected_chasing']}\n"
+                f"• כתבות כלליות / PR / לא רלוונטיות: {stats['rejected_irrelevant']}\n"
+                f"• מניות זרות שנחסמו: {stats['rejected_foreign']}\n"
+                f"• ציון איכות נמוך מהסף ({MIN_NEWS_SCORE_CATALYST}): {stats['rejected_score']}\n"
+                f"• נחסמו עקב שוק סגור: {stats['rejected_closed']}\n"
+                f"• פני-סטוקס / נזילות נמוכה: {stats['rejected_liquidity']}\n"
+                f"• נחסמו עקב זינוק קיצוני (>{MAX_POSITIVE_GAP_PCT}%): {stats['rejected_chasing']}\n"
+                f"• נחסמו עקב ירידה למרות חדשות (<{MIN_NEGATIVE_GAP_PCT}%): {stats['rejected_sell_news']}\n"
+                f"• נחסמו עקב סינון טכני (RSI/SMA50): {stats['rejected_technical']}\n"
                 f"• שגיאות חיבור למנוע AI: {stats['ai_failed']}\n\n"
                 f"📝 דוגמאות לכותרות שנסרקו וסוננו:\n{samples_text}"
             )
@@ -618,7 +854,7 @@ def scan_watchlist_technical(manual_chat_id=None):
 
     for ticker in WATCHLIST:
         try:
-            if not is_manual and is_in_cooldown(ticker, hours=48):
+            if not is_manual and is_in_cooldown(ticker, hours=TECH_COOLDOWN_HOURS):
                 continue
 
             market_status = check_market_status(ticker)
@@ -634,6 +870,7 @@ def scan_watchlist_technical(manual_chat_id=None):
 
             price = quote["live_price"]
             avg_vol_20d = quote["avg_volume_20d"]
+            currency_sym = quote["currency_sym"]
 
             df = yf.download(ticker, period="75d", interval="1d", progress=False)
             if df.empty or len(df) < 35:
@@ -695,7 +932,7 @@ def scan_watchlist_technical(manual_chat_id=None):
             min_sl_price = price * 0.945
             max_sl_price = price * 0.970
 
-            sl_price = round(max(min_sl_price, min(max_sl_price, raw_sl)), 2)
+            sl_price = smart_round(max(min_sl_price, min(max_sl_price, raw_sl)))
             if sl_price >= curr_sma20:
                 continue
 
@@ -703,10 +940,9 @@ def scan_watchlist_technical(manual_chat_id=None):
             tp1_pct = risk_pct * 2.0
             tp2_pct = risk_pct * 3.0
 
-            tp1_price = round(price * (1 + tp1_pct / 100), 2)
-            tp2_price = round(price * (1 + tp2_pct / 100), 2)
+            tp1_price = smart_round(price * (1 + tp1_pct / 100))
+            tp2_price = smart_round(price * (1 + tp2_pct / 100))
 
-            currency_sym = "₪" if ticker.endswith(".TA") else "$"
             tv_url = get_tradingview_url(ticker)
             pattern_desc = "נר פטיש" if is_hammer else "נר ירוק חזק עקב נגיעה ב-MA20"
 
@@ -715,15 +951,15 @@ def scan_watchlist_technical(manual_chat_id=None):
                 f"**מניה:** {ticker} | **עוצמה:** HIGH 🔥\n"
                 f"**מצב שוק:** {market_status}\n\n"
                 f"💡 **ניתוח והסקה:**\n"
-                f"• מיקום ממוצע 20: {currency_sym}{curr_sma20:.2f} (מרחק: {dist_percent:.2f}% | שיפוע עולה)\n"
+                f"• מיקום ממוצע 20: {format_price(curr_sma20, currency_sym)} (מרחק: {dist_percent:.2f}% | שיפוע עולה)\n"
                 f"• תבנית שנצפתה: {pattern_desc} (נפח יחסי: {rvol:.1f}x | RSI: {curr_rsi:.0f})\n"
-                f"• בדיקת סטופ לוס ({risk_pct:.1f}% מותאם ATR): {currency_sym}{sl_price:.2f} (מתחת לתמיכת MA20)\n\n"
+                f"• בדיקת סטופ לוס ({risk_pct:.1f}% מותאם ATR): {format_price(sl_price, currency_sym)} (מתחת לתמיכת MA20)\n\n"
                 f"📌 **המלצת קנייה:** כניסה מומלצת על בסיס נגיעה ואישור תמיכה ב-MA20.\n\n"
                 f"🎯 **פרמטרי פוזיציה (BUY):**\n"
-                f"• מחיר כניסה משוער: {currency_sym}{price:.2f}\n"
-                f"• Stop Loss ({risk_pct:.1f}%): {currency_sym}{sl_price:.2f}\n"
-                f"• Target 1 ({tp1_pct:.1f}%): {currency_sym}{tp1_price:.2f} *(מימוש 50% והעלאת סטופ לכניסה)*\n"
-                f"• Target 2 ({tp2_pct:.1f}%): {currency_sym}{tp2_price:.2f}"
+                f"• מחיר כניסה משוער: {format_price(price, currency_sym)}\n"
+                f"• Stop Loss ({risk_pct:.1f}%): {format_price(sl_price, currency_sym)}\n"
+                f"• Target 1 ({tp1_pct:.1f}%): {format_price(tp1_price, currency_sym)} *(מימוש 50% והעלאת סטופ לכניסה)*\n"
+                f"• Target 2 ({tp2_pct:.1f}%): {format_price(tp2_price, currency_sym)}"
             )
 
             markup = InlineKeyboardMarkup()
@@ -735,6 +971,12 @@ def scan_watchlist_technical(manual_chat_id=None):
             target_chat = manual_chat_id or TELEGRAM_CHAT_ID
             if bot and target_chat:
                 bot.send_message(target_chat, msg, parse_mode="Markdown", reply_markup=markup)
+                log_alert_history(
+                    source="tech", ticker=ticker, event_type="ma20_pullback",
+                    quality_score=0.0, entry_price=price, sl_price=sl_price,
+                    tp1_price=tp1_price, tp2_price=tp2_price, currency=currency_sym,
+                    gap_percent=quote["gap_percent"], rsi=curr_rsi, summary_hebrew=pattern_desc
+                )
                 if not is_manual:
                     set_cooldown(ticker)
                 sent_count += 1
@@ -774,22 +1016,24 @@ def run_demo_us(chat_id):
         return
 
     price = quote["live_price"]
-    sl = round(price * 0.965, 2)
-    tp1 = round(price * 1.07, 2)
-    tp2 = round(price * 1.14, 2)
+    tech_ctx = get_news_technical_context("NVDA", price)
+    risk_pct = tech_ctx.get("risk_pct", 4.0)
+    sl = smart_round(price * (1 - risk_pct / 100.0))
+    tp1 = smart_round(price * (1 + risk_pct * 2 / 100.0))
+    tp2 = smart_round(price * (1 + risk_pct * 3 / 100.0))
     market_status = check_market_status("NVDA")
 
     msg = (
-        f"🧪 **[בדיקת מערכת ארה\"ב] איתות חדשותי מתפרץ (קנייה)**\n"
+        f"🧪 **[בדיקת מערכת ארה\"ב] איתות חדשותי מובחר (קנייה)**\n"
         f"**מניה:** NVDA | **ציון AI:** 9.0/10 🔥\n"
         f"**מצב שוק:** {market_status}\n"
         f"**כותרת/דיווח:** {sample_title}\n\n"
-        f"💡 **ניתוח והסקה:**\nהמערכת הצליחה להתחבר למנוע ה-AI, לשלוף מחיר שוק חי בדולרים ולבנות איתות מלא.\n\n"
-        f"🎯 **פרמטרי פוזיציה (BUY):**\n"
-        f"• מחיר כניסה חי משוער: ${price:.2f}\n"
-        f"• Stop Loss (3.5%): ${sl:.2f}\n"
-        f"• Target 1 (7%): ${tp1:.2f}\n"
-        f"• Target 2 (14%): ${tp2:.2f}"
+        f"💡 **ניתוח והסקה:**\nהמערכת הצליחה להתחבר למנוע ה-AI, לשלוף מחיר שוק חי ולחשב סטופ דינמי מבוסס ATR.\n\n"
+        f"🎯 **פרמטרי פוזיציה (BUY - מותאם ATR):**\n"
+        f"• מחיר כניסה חי משוער: {format_price(price, '$')}\n"
+        f"• Stop Loss ({risk_pct:.1f}%): {format_price(sl, '$')}\n"
+        f"• Target 1 ({risk_pct * 2:.1f}%): {format_price(tp1, '$')}\n"
+        f"• Target 2 ({risk_pct * 3:.1f}%): {format_price(tp2, '$')}"
     )
     markup = InlineKeyboardMarkup()
     markup.add(
@@ -824,22 +1068,26 @@ def run_demo_il(chat_id):
         return
 
     price = quote["live_price"]
-    sl = round(price * 0.965, 2)
-    tp1 = round(price * 1.07, 2)
-    tp2 = round(price * 1.14, 2)
+    currency_sym = quote["currency_sym"]
+    tech_ctx = get_news_technical_context(ticker, price)
+    risk_pct = tech_ctx.get("risk_pct", 4.0)
+    sl = smart_round(price * (1 - risk_pct / 100.0))
+    tp1 = smart_round(price * (1 + risk_pct * 2 / 100.0))
+    tp2 = smart_round(price * (1 + risk_pct * 3 / 100.0))
     market_status = check_market_status(ticker)
 
+    il_summary = parsed.get('summary_hebrew', 'זיהוי מוצלח של חברה ישראלית מכותרת בעברית ושליפת מחיר בבורסת תל אביב.')
     msg = (
-        f"🧪 **[בדיקת מערכת ישראל] איתות חדשותי מתפרץ (קנייה)**\n"
+        f"🧪 **[בדיקת מערכת ישראל] איתות חדשותי מובחר (קנייה)**\n"
         f"**מניה:** {ticker} | **ציון AI:** {parsed.get('quality_score', 9.0)}/10 🔥\n"
         f"**מצב שוק:** {market_status}\n"
         f"**כותרת/דיווח:** {sample_title}\n\n"
-        f"💡 **ניתוח והסקה:**\n{parsed.get('summary_hebrew', 'זיהוי מוצלח של חברה ישראלית מכותרת בעברית ושליפת מחיר בבורסת ת\"א.')}\n\n"
-        f"🎯 **פרמטרי פוזיציה (BUY):**\n"
-        f"• מחיר כניסה חי משוער: ₪{price:.2f}\n"
-        f"• Stop Loss (3.5%): ₪{sl:.2f}\n"
-        f"• Target 1 (7%): ₪{tp1:.2f}\n"
-        f"• Target 2 (14%): ₪{tp2:.2f}"
+        f"💡 **ניתוח והסקה:**\n{il_summary}\n\n"
+        f"🎯 **פרמטרי פוזיציה (BUY - מותאם ATR):**\n"
+        f"• מחיר כניסה חי משוער: {format_price(price, currency_sym)}\n"
+        f"• Stop Loss ({risk_pct:.1f}%): {format_price(sl, currency_sym)}\n"
+        f"• Target 1 ({risk_pct * 2:.1f}%): {format_price(tp1, currency_sym)}\n"
+        f"• Target 2 ({risk_pct * 3:.1f}%): {format_price(tp2, currency_sym)}"
     )
     markup = InlineKeyboardMarkup()
     markup.add(
@@ -861,8 +1109,8 @@ if bot:
             msg = bot.send_message(
                 call.message.chat.id,
                 f"📊 **חישוב גודל פוזיציה עבור {ticker}**\n"
-                f"מחיר כניסה: {currency_sym}{price} | סטופ לוס: {currency_sym}{sl}\n\n"
-                f"אנא הקלד את סכום הסיכון הכספי שברצונך לסכן (לדוגמה: 100 או 500):"
+                f"מחיר כניסה: {format_price(price, currency_sym)} | סטופ לוס: {format_price(sl, currency_sym)}\n\n"
+                f"אנא הקלד את סכום הסיכון הכספי שברצונך לסכן (במטבע של המניה, לדוגמה: 100 או 500):"
             )
             bot.register_next_step_handler(msg, process_risk_amount, ticker, price, sl)
         except Exception as e:
@@ -899,9 +1147,9 @@ if bot:
     def cmd_start_or_status(message):
         bot.reply_to(
             message,
-            "🤖 PazPSTrading Bot v3.4 (Anti-Loop + US & Israel) פעיל ומוכן!\n\n"
+            "🤖 PazPSTrading Bot v3.5 (Enhanced Risk + Anti-Spam + US & Israel) פעיל ומוכן!\n\n"
             "פקודות בקרה זמינות:\n"
-            "• /test_news - סריקת חדשות ידנית ברקע + דוח אבחון\n"
+            "• /test_news - סריקת חדשות ידנית ברקע + דוח אבחון מפורט\n"
             "• /test_tech - סריקה טכנית ידנית ברקע\n"
             "• /test_news_demo - סימולציה למניה אמריקאית (NVDA)\n"
             "• /test_news_demo_il - סימולציה למניה ישראלית (ESLT.TA)"
@@ -934,7 +1182,7 @@ if bot:
 
 @app.route("/", methods=["GET"])
 def index():
-    return "PazPSTrading Bot v3.4 (Anti-Loop + US & Israel) is running smoothly!", 200
+    return "PazPSTrading Bot v3.5 (Enhanced Risk + Anti-Spam + US & Israel) is running smoothly!", 200
 
 @app.route("/set_webhook", methods=["GET"])
 def set_webhook_route():
